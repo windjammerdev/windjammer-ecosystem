@@ -1,0 +1,320 @@
+use crate::Header
+use crate::NpyArray
+use crate::parse_header
+use crate::read
+use crate::to_f32
+use crate::to_f64
+use crate::to_i64
+
+// Every fixture is built here, byte by byte.
+
+const LIMIT: int = 4096
+
+fn bytes_of(values: Vec<int>) -> Vec<u8> {
+    let mut o: Vec<u8> = []
+    for v in values {
+        o.push(v as u8)
+    }
+    o
+}
+
+fn append(out: Vec<u8>, more: Vec<u8>) -> Vec<u8> {
+    let mut o = out
+    for b in more {
+        o.push(b)
+    }
+    o
+}
+
+fn text_bytes(text: string) -> Vec<u8> {
+    let mut o: Vec<u8> = []
+    for c in text.bytes() {
+        o.push(c)
+    }
+    o
+}
+
+// Magic, version, then the header length (2 bytes for version 1, else 4) and the text as given.
+fn npy_raw(major: int, declared_len: int, text: Vec<u8>, payload: Vec<u8>) -> Vec<u8> {
+    let mut o = bytes_of([147])
+    o = append(o, text_bytes("NUMPY"))
+    o = append(o, bytes_of([major, 0, declared_len & 255, (declared_len >> 8) & 255]))
+    if major > 1 {
+        o = append(o, bytes_of([(declared_len >> 16) & 255, (declared_len >> 24) & 255]))
+    }
+    append(append(o, text), payload)
+}
+
+fn npy(major: int, header: string, payload: Vec<u8>) -> Vec<u8> {
+    let text = text_bytes(header)
+    let len = text.len() as int
+    npy_raw(major, len, text, payload)
+}
+
+fn dict(descr: string, shape: string) -> string {
+    "{'descr': '${descr}', 'fortran_order': False, 'shape': ${shape}, }\n"
+}
+
+fn zeros(n: int) -> Vec<u8> {
+    let mut o: Vec<u8> = []
+    let mut i = 0
+    while i < n {
+        o.push(0 as u8)
+        i = i + 1
+    }
+    o
+}
+
+fn error_of(result: Result<NpyArray, string>) -> string {
+    match result {
+        Ok(_) => "ok",
+        Err(e) => e,
+    }
+}
+
+fn integers(file: Vec<u8>) -> Vec<int> {
+    match read(file, LIMIT) {
+        Ok(array) => to_i64(array) ?? [],
+        Err(_) => [],
+    }
+}
+
+fn doubles(file: Vec<u8>) -> Vec<f64> {
+    match read(file, LIMIT) {
+        Ok(array) => to_f64(array) ?? [],
+        Err(_) => [],
+    }
+}
+
+@test
+fn test_f4_values_and_multi_dimensional_shape() {
+    // 1.0, -2.5, 0.5, 0.0, 3.0, -0.25
+    let payload = bytes_of([0, 0, 128, 63, 0, 0, 32, 192, 0, 0, 0, 63, 0, 0, 0, 0, 0, 0, 64, 64, 0, 0, 128, 190])
+    let file = npy(1, dict("<f4", "(1, 2, 3)"), payload)
+    match read(file, LIMIT) {
+        Ok(array) => {
+            assert_eq(array.dtype, "<f4")
+            assert_eq(array.shape, [1, 2, 3])
+            assert_eq(array.data.len() as int, 24)
+            let singles = to_f32(array) ?? []
+            assert_eq(singles.len() as int, 6)
+            assert_eq(singles[0], 1.0 as f32)
+            assert_eq(singles[1], -2.5 as f32)
+            assert_eq(singles[5], -0.25 as f32)
+        },
+        Err(e) => assert(false, e),
+    }
+    let wide = doubles(file)
+    assert_eq(wide.len() as int, 6)
+    assert_eq(wide[4], 3.0)
+}
+
+@test
+fn test_f4_infinity_nan_and_subnormal() {
+    let payload = bytes_of([0, 0, 128, 127, 0, 0, 128, 255, 0, 0, 192, 127, 1, 0, 0, 0])
+    let values = doubles(npy(1, dict("<f4", "(4,)"), payload))
+    assert_eq(values.len() as int, 4)
+    assert(values[0].is_infinite() && values[0] > 0.0, "+inf")
+    assert(values[1].is_infinite() && values[1] < 0.0, "-inf")
+    assert(values[2].is_nan(), "nan")
+    assert(values[3] > 0.0 && values[3] < 1.0e-44, "smallest subnormal")
+}
+
+@test
+fn test_f8_values() {
+    // 1.0, -2.5, 0.1
+    let payload = bytes_of([0, 0, 0, 0, 0, 0, 240, 63, 0, 0, 0, 0, 0, 0, 4, 192, 154, 153, 153, 153, 153, 153, 185, 63])
+    let values = doubles(npy(1, dict("<f8", "(3,)"), payload))
+    assert_eq(values.len() as int, 3)
+    assert_eq(values[0], 1.0)
+    assert_eq(values[1], -2.5)
+    assert_eq(values[2], 0.1)
+}
+
+@test
+fn test_i4_and_i8_are_signed() {
+    let i4 = npy(1, dict("<i4", "(3,)"), bytes_of([255, 255, 255, 255, 0, 0, 0, 128, 255, 255, 255, 127]))
+    assert_eq(integers(i4), [-1, -2147483648, 2147483647])
+    let i8_payload = bytes_of([255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 1, 0, 0, 0, 254, 255, 255, 255, 255, 255, 255, 127])
+    assert_eq(integers(npy(1, dict("<i8", "(3,)"), i8_payload)), [-1, 4294967296, 9223372036854775806])
+}
+
+@test
+fn test_unsigned_signed_byte_and_bool() {
+    let raw = bytes_of([0, 1, 128, 255])
+    assert_eq(integers(npy(1, dict("|u1", "(4,)"), raw)), [0, 1, 128, 255])
+    let raw2 = bytes_of([0, 1, 128, 255])
+    assert_eq(integers(npy(1, dict("<u1", "(4,)"), raw2)), [0, 1, 128, 255])
+    let raw3 = bytes_of([0, 1, 128, 255])
+    assert_eq(integers(npy(1, dict("|i1", "(4,)"), raw3)), [0, 1, -128, -1])
+    let raw4 = bytes_of([0, 1, 1, 0])
+    assert_eq(integers(npy(1, dict("|b1", "(2, 2)"), raw4)), [0, 1, 1, 0])
+    let u2 = bytes_of([1, 0, 255, 255])
+    assert_eq(integers(npy(1, dict("<u2", "(2,)"), u2)), [1, 65535])
+}
+
+@test
+fn test_accessors_refuse_the_wrong_dtype() {
+    match read(npy(1, dict("<f8", "(1,)"), zeros(8)), LIMIT) {
+        Ok(array) => {
+            assert_eq(to_f32(array).is_err(), true)
+            assert_eq(to_i64(array).is_err(), true)
+        },
+        Err(e) => assert(false, e),
+    }
+    match read(npy(1, dict("<i4", "(1,)"), zeros(4)), LIMIT) {
+        Ok(array) => assert_eq(to_f64(array).is_err(), true),
+        Err(e) => assert(false, e),
+    }
+}
+
+@test
+fn test_accessor_refuses_a_hand_built_partial_element() {
+    let array = NpyArray { dtype: "<i4", shape: [1], data: bytes_of([1, 2, 3]) }
+    assert_eq(to_i64(array).is_err(), true)
+}
+
+@test
+fn test_version_2_and_3_headers() {
+    assert_eq(integers(npy(2, dict("<u2", "(2,)"), bytes_of([7, 0, 8, 0]))), [7, 8])
+    assert_eq(integers(npy(3, dict("<u2", "(1,)"), bytes_of([9, 0]))), [9])
+}
+
+@test
+fn test_scalar_and_empty_arrays() {
+    match read(npy(1, dict("<i4", "()"), bytes_of([42, 0, 0, 0])), LIMIT) {
+        Ok(array) => {
+            assert_eq(array.shape.len() as int, 0)
+            assert_eq(to_i64(array) ?? [], [42])
+        },
+        Err(e) => assert(false, e),
+    }
+    match read(npy(1, dict("<f4", "(1000000000000, 0)"), zeros(0)), 0) {
+        Ok(array) => assert_eq(array.data.len() as int, 0),
+        Err(e) => assert(false, e),
+    }
+}
+
+@test
+fn test_header_accepts_any_key_order_and_optional_commas() {
+    match parse_header("{\"shape\": (5,), 'fortran_order': False, 'descr': '|u1'}   \n") {
+        Ok(header) => {
+            assert_eq(header.descr, "|u1")
+            assert_eq(header.fortran_order, false)
+            assert_eq(header.shape, [5])
+        },
+        Err(e) => assert(false, e),
+    }
+    match parse_header("{'fortran_order': True, 'descr': '>f4', 'shape': (2, 3,), }") {
+        Ok(header) => {
+            assert_eq(header.descr, ">f4")
+            assert_eq(header.fortran_order, true)
+            assert_eq(header.shape, [2, 3])
+        },
+        Err(e) => assert(false, e),
+    }
+}
+
+fn header_is_refused(text: string) -> bool {
+    match parse_header(text) {
+        Ok(_) => false,
+        Err(_) => true,
+    }
+}
+
+@test
+fn test_malformed_headers_are_refused() {
+    assert(header_is_refused(""), "empty")
+    assert(header_is_refused("{"), "open brace only")
+    assert(header_is_refused("{'descr': '<f4"), "unterminated string")
+    assert(header_is_refused("{'descr': '<f4', 'fortran_order': False}"), "missing shape")
+    assert(header_is_refused("{'descr': '<f4', 'descr': '<f4', 'fortran_order': False, 'shape': ()}"), "repeated key")
+    assert(header_is_refused("{'descr': '<f4', 'fortran_order': False, 'shape': (), 'extra': 1}"), "unknown key")
+    assert(header_is_refused("{'descr': '<f4', 'fortran_order': 0, 'shape': ()}"), "non-bool order")
+    assert(header_is_refused("{'descr': '<f4', 'fortran_order': False, 'shape': (5)}"), "not a tuple")
+    assert(header_is_refused("{'descr': '<f4', 'fortran_order': False, 'shape': (-1,)}"), "negative")
+    assert(header_is_refused("{'descr': '<f4', 'fortran_order': False, 'shape': (,)}"), "lone comma")
+    assert(header_is_refused("{'descr': '<f4', 'fortran_order': False, 'shape': (99999999999999999999,)}"), "huge")
+    assert(header_is_refused("{'descr': '<f4' 'fortran_order': False, 'shape': ()}"), "missing comma")
+    assert(header_is_refused("{'descr': '<f4', 'fortran_order': False, 'shape': ()} x"), "trailing text")
+    assert(header_is_refused("{'descr': [('a', '<f4')], 'fortran_order': False, 'shape': ()}"), "structured")
+}
+
+@test
+fn test_unsupported_dtypes_are_refused() {
+    assert_eq(error_of(read(npy(1, dict(">f4", "(1,)"), zeros(4)), LIMIT)), "unsupported dtype: big-endian data is not supported")
+    assert_eq(error_of(read(npy(1, dict("|O", "(1,)"), zeros(8)), LIMIT)), "unsupported dtype: |O")
+    assert_eq(error_of(read(npy(1, dict("<c8", "(1,)"), zeros(8)), LIMIT)), "unsupported dtype: <c8")
+}
+
+@test
+fn test_bad_magic_and_version() {
+    assert_eq(error_of(read([], LIMIT)), "bad magic: not a .npy file")
+    assert_eq(error_of(read(text_bytes("not an array"), LIMIT)), "bad magic: not a .npy file")
+    assert_eq(error_of(read(npy(4, dict("<f4", "()"), zeros(4)), LIMIT)), "unsupported .npy format version")
+    assert_eq(error_of(read(npy(0, dict("<f4", "()"), zeros(4)), LIMIT)), "unsupported .npy format version")
+    let mut minor = npy(1, dict("<f4", "()"), zeros(4))
+    minor[7] = 1 as u8
+    assert_eq(error_of(read(minor, LIMIT)), "unsupported .npy format version")
+}
+
+@test
+fn test_non_ascii_header_is_refused_before_version_3() {
+    let mut file = npy(1, dict("<f4", "()"), zeros(4))
+    file[12] = 200 as u8
+    assert_eq(error_of(read(file, LIMIT)), "malformed header: not ASCII")
+}
+
+@test
+fn test_max_bytes_is_enforced() {
+    assert_eq(error_of(read(npy(1, dict("<f4", "(2, 2)"), zeros(16)), 16)), "ok")
+    assert_eq(error_of(read(npy(1, dict("<f4", "(2, 2)"), zeros(16)), 15)), "array is larger than max_bytes")
+    assert_eq(error_of(read(npy(1, dict("<f4", "()"), zeros(4)), 3)), "array is larger than max_bytes")
+    // A product far above 64 bits is refused without overflowing.
+    let huge = npy(1, dict("<f8", "(1000000000000, 1000000000000, 1000000000000)"), zeros(0))
+    assert_eq(error_of(read(huge, LIMIT)), "array is larger than max_bytes")
+}
+
+@test
+fn test_every_truncation_is_an_error() {
+    let file = npy(2, dict("<u2", "(3,)"), zeros(6))
+    let total = file.len() as int
+    let mut cut = 0
+    while cut < total {
+        let mut short: Vec<u8> = []
+        let mut i = 0
+        while i < cut {
+            short.push(file[i])
+            i = i + 1
+        }
+        assert_eq(read(short, LIMIT).is_err(), true)
+        cut = cut + 1
+    }
+}
+
+@test
+fn test_mutation_truncated_payload() {
+    let file = npy(1, dict("<i4", "(3,)"), zeros(8))
+    assert_eq(error_of(read(file, LIMIT)), "truncated payload: shorter than the shape requires")
+}
+
+@test
+fn test_mutation_shape_size_mismatch() {
+    let file = npy(1, dict("<i4", "(2,)"), zeros(12))
+    assert_eq(error_of(read(file, LIMIT)), "payload size mismatch: longer than the shape requires")
+}
+
+@test
+fn test_mutation_fortran_order() {
+    let header = "{'descr': '<i4', 'fortran_order': True, 'shape': (2, 2), }\n"
+    let file = npy(1, header, zeros(16))
+    assert_eq(error_of(read(file, LIMIT)), "fortran_order arrays are not supported")
+}
+
+@test
+fn test_mutation_header_length_past_end() {
+    let text = text_bytes(dict("<i4", "(0,)"))
+    let declared = (text.len() as int) + 100
+    let file = npy_raw(1, declared, text, zeros(0))
+    assert_eq(error_of(read(file, LIMIT)), "header length runs past the end of the data")
+}

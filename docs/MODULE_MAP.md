@@ -83,6 +83,7 @@
 | wj-validate | Field validators | std |
 | wj-wav | WAV header parse, PCM/float decode, PCM16 encode | std |
 | wj-gltf | GLB node hierarchy, world transforms, mesh bounds from POSITION min/max | std |
+| wj-npy | NumPy `.npy` reader: header parse, C-order little-endian arrays, size-bounded | std |
 | wj-ws | WebSocket frames, messages and handshake | std |
 | wj-yaml | YAML to JSON | std |
 
