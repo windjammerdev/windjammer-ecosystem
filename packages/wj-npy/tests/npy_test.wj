@@ -318,3 +318,40 @@ fn test_mutation_header_length_past_end() {
     let file = npy_raw(1, declared, text, zeros(0))
     assert_eq(error_of(read(file, LIMIT)), "header length runs past the end of the data")
 }
+
+// A version 2 header of more than 65,535 bytes: the dict, then space padding, then the newline.
+fn long_header_text() -> Vec<u8> {
+    let mut o = text_bytes("{'descr': '<u2', 'fortran_order': False, 'shape': (1,), }")
+    let mut i = 0
+    while i < 70000 {
+        o.push(32 as u8)
+        i = i + 1
+    }
+    o.push(10 as u8)
+    o
+}
+
+@test
+fn test_mutation_version_2_header_length_uses_all_four_bytes() {
+    let text = long_header_text()
+    let real = text.len() as int
+    assert(real > 65535, "the fixture header must not fit in 16 bits")
+    let file = npy_raw(2, real, text, bytes_of([5, 0]))
+    assert_eq(error_of(read(file, LIMIT)), "ok")
+    assert_eq(integers(file), [5])
+    // The low 16 bits of this length equal the real one; only the high bytes say it runs past the end.
+    let long = npy_raw(2, real + 65536, long_header_text(), bytes_of([5, 0]))
+    assert_eq(error_of(read(long, LIMIT)), "header length runs past the end of the data")
+}
+
+@test
+fn test_mutation_f8_subnormal_has_no_implicit_leading_one() {
+    let values = doubles(npy(1, dict("<f8", "(1,)"), bytes_of([1, 0, 0, 0, 0, 0, 0, 0])))
+    assert_eq(values.len() as int, 1)
+    assert_eq(values[0], 4.9406564584124654e-324)
+}
+
+@test
+fn test_mutation_bool_byte_above_one_reads_as_one() {
+    assert_eq(integers(npy(1, dict("|b1", "(1,)"), bytes_of([2]))), [1])
+}
