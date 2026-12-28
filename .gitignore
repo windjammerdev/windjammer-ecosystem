@@ -51,7 +51,8 @@ tmp_*
 .cargo-home/
 
 # Claude plugin runtime state
-.claude/
+.claude/*
+!.claude/settings.json
 
 # Generated output (never source)
 gen/
