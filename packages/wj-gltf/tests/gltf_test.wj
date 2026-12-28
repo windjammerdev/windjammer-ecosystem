@@ -6,6 +6,7 @@ use crate::node_by_name
 use crate::world_position
 use crate::extras_str
 use crate::GlbScene
+use crate::Bounds
 use std::strings
 
 // ---- test-only GLB writer -------------------------------------------------
