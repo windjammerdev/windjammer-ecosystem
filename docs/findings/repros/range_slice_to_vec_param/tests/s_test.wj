@@ -1,0 +1,5 @@
+use crate::head_count
+
+fn test_head() {
+    assert_eq(head_count([1 as u8, 2 as u8, 3 as u8]), 2)
+}

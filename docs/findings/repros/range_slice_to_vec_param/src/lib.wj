@@ -1,0 +1,8 @@
+/// `count(bytes[0..2])`: the range index is passed as `&bytes[0..2]`, a `&[u8]`, to a `Vec<u8>` parameter (E0308 "expected `&Vec<u8>`, found `&[u8]`").
+pub fn count(bytes: Vec<u8>) -> int {
+    bytes.len() as int
+}
+
+pub fn head_count(bytes: Vec<u8>) -> int {
+    count(bytes[0..2])
+}

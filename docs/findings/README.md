@@ -31,6 +31,7 @@ the Rust backend does not.
 | 12 | `db.connect("sqlite:<path>?mode=rwc")` under an explicit `[capabilities]` grant: the check reads the URL as the relative path `./sqlite:/private/var/...` and refuses a database in the test scratch directory that the plain path opens (exit 126). | [`db_sqlite_url_capability`](repros/db_sqlite_url_capability) | tests connect with a plain path. |
 | 13 | The runtime feature groups are decided from the library's generated Rust only: a test file that is the sole user of `std::db` gets `use windjammer_runtime::db;` with the `db` feature left out (E0432 "configured out"). | [`runtime_feature_from_tests_only`](repros/runtime_feature_from_tests_only) | `wj-sqlite` uses `std::db` in its library (`verify`). |
 | 14 | `items(n)?.len() as int` as a struct field: the interpreter reports `a Result has no method __opt_chain`. | [`try_then_method_in_struct_literal`](repros/try_then_method_in_struct_literal) | bind the `?` result first. |
+| 15 | A range index passed where a `Vec<u8>` is expected, `count(bytes[0..2])` or `let head: Vec<u8> = bytes[0..2]`, compiles to `&bytes[0..2]`, a `&[u8]` (E0308 "expected `&Vec<u8>`, found `&[u8]`"). Interpreted it works. | [`range_slice_to_vec_param`](repros/range_slice_to_vec_param) | `wj-image` tests take a prefix with a `push` loop. |
 
 Sweep method: `~/src/wj-wt/bin/slot wj run --allow process=sh scripts/health_sweep.wj <wj> <logdir> both packages/* apps/*`,
 then `scripts/health_table.wj` renders the table. The compiler's own `scripts/ecosystem_width_gate.wj` runs the compiled
