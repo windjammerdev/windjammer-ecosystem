@@ -27,6 +27,19 @@ fn append(out: Vec<u8>, extra: Vec<u8>) -> Vec<u8> {
     o
 }
 
+// The first n bytes. A range index such as `bytes[0..n]` passed to a `Vec<u8>` parameter does not compile yet
+// (finding 15).
+fn prefix(bytes: Vec<u8>, n: int) -> Vec<u8> {
+    let mut o: Vec<u8> = Vec::new()
+    for b in bytes {
+        if o.len() as int == n {
+            break
+        }
+        o.push(b)
+    }
+    o
+}
+
 fn zeros(out: Vec<u8>, n: int) -> Vec<u8> {
     let mut o = out
     let mut i = 0
@@ -160,7 +173,7 @@ fn test_refuses_a_truncated_info_header() {
     // No room for the header size field, then a header that stops one byte short.
     assert_eq(error_of(decode_bmp(zeros([66 as u8, 77 as u8], 12))), "truncated BMP info header")
     let full = plain(1, 1)
-    assert_eq(error_of(decode_bmp(full[0..53])), "truncated BMP info header")
+    assert_eq(error_of(decode_bmp(prefix(full, 53))), "truncated BMP info header")
 }
 
 @test
@@ -229,7 +242,7 @@ fn test_refuses_a_pixel_offset_past_the_end() {
 @test
 fn test_refuses_truncated_pixel_data() {
     // One byte short of the last row's padding.
-    let file = append(plain(3, 2), stored_rows()[0..23])
+    let file = append(plain(3, 2), prefix(stored_rows(), 23))
     assert_eq(error_of(decode_bmp(file)), "truncated BMP pixel data")
     assert_eq(error_of(decode_bmp(plain(1, 1))), "truncated BMP pixel data")
 }
