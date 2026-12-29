@@ -8,6 +8,10 @@ use std::strings
 // A dimension above this is refused while the header is parsed, so that digit accumulation cannot overflow.
 const MAX_DIMENSION: int = 1000000000000000
 
+// Header text longer than this many bytes is refused. Real headers are a few hundred bytes (the dict padded to a
+// 64-byte boundary), so this leaves wide margin while bounding the work done on untrusted input.
+const MAX_HEADER_BYTES: int = 10000
+
 /// The three entries of the header dictionary.
 pub struct Header {
     pub descr: string,
@@ -291,13 +295,19 @@ pub fn read(data: Vec<u8>, max_bytes: int) -> Result<NpyArray, string> {
     if text_len > total - text_start {
         return Err("header length runs past the end of the data")
     }
+    if text_len > MAX_HEADER_BYTES {
+        return Err("header is larger than 10000 bytes")
+    }
     let payload_start = text_start + text_len
     let raw = slice(data, text_start, payload_start)
     if major < 3 {
-        for c in raw {
-            if (c as int) > 127 {
+        // Index loop: `for c in raw` would consume `raw`, which `utf8_decode` needs below.
+        let mut at = 0
+        while at < (raw.len() as int) {
+            if byte_at(raw, at) > 127 {
                 return Err("malformed header: not ASCII")
             }
+            at = at + 1
         }
     }
     let text = match encoding.utf8_decode(raw) {
