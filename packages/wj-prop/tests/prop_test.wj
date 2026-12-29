@@ -11,6 +11,7 @@ use crate::check::describe
 use crate::check::with_cases
 use crate::check::with_seed
 use crate::rng::new_rng
+use crate::tape::tape_from_seed
 
 const LEN20: int = 20
 const LEN30: int = 30
@@ -185,4 +186,23 @@ fn test_shrinking_is_bounded() {
     assert(!capped.ok, "fails")
     assert(capped.shrink_steps <= 6, "at most a few steps past the cap")
     assert(cfg.cases == 10, "config helper")
+}
+
+@test
+fn test_every_case_draws_its_input_from_its_own_tape() {
+    let ints = check_int(config(), ZERO, MILLION, |n| n % 7 != 3)
+    assert(!ints.ok, "fails")
+    let mut t = tape_from_seed(42, ints.case)
+    assert_eq(ints.failing, "${t.draw_int(ZERO, MILLION)}")
+    let vecs = check_ints(config(), LEN30, ZERO, FIFTY, |v| v.len() < 5)
+    assert(!vecs.ok, "fails")
+    let mut u = tape_from_seed(42, vecs.case)
+    let len = u.draw_int(ZERO, LEN30)
+    let mut parts: Vec<string> = Vec::new()
+    let mut i = 0
+    while i < len {
+        parts.push("${u.draw_int(ZERO, FIFTY)}")
+        i = i + 1
+    }
+    assert_eq(vecs.failing, "[${parts.join(", ")}]")
 }

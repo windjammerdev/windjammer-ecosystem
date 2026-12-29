@@ -1,6 +1,6 @@
 use std::strings
-use crate::rng::new_rng
-use crate::rng::Rng
+use crate::tape::Tape
+use crate::tape::tape_from_seed
 
 pub struct Config {
     /// How many random cases to try.
@@ -51,8 +51,9 @@ pub fn assert_holds(r: Report) {
     assert(r.ok, describe(r))
 }
 
-fn rng_for(cfg: Config, case: int) -> Rng {
-    new_rng(cfg.seed, case)
+/// Every case draws its input from its own tape: case `i` is stream `i` of the run's seed.
+fn tape_for(cfg: Config, case: int) -> Tape {
+    tape_from_seed(cfg.seed, case)
 }
 
 // ---- integers ----
@@ -97,8 +98,8 @@ fn shrink_int(cfg: Config, lo: int, start: int, prop: fn(int) -> bool) -> (int, 
 pub fn check_int(cfg: Config, lo: int, hi: int, prop: fn(int) -> bool) -> Report {
     let mut case = 0
     while case < cfg.cases {
-        let mut rng = rng_for(cfg, case)
-        let n = rng.range(lo, hi)
+        let mut t = tape_for(cfg, case)
+        let n = t.draw_int(lo, hi)
         if !prop(n) {
             let (small, steps) = shrink_int(cfg, lo, n, prop)
             return Report { ok: false, cases_run: case + 1, seed: cfg.seed, case: case, failing: "${n}", shrunk: "${small}", shrink_steps: steps }
@@ -112,9 +113,9 @@ pub fn check_int(cfg: Config, lo: int, hi: int, prop: fn(int) -> bool) -> Report
 pub fn check_int_pair(cfg: Config, lo: int, hi: int, prop: fn(int, int) -> bool) -> Report {
     let mut case = 0
     while case < cfg.cases {
-        let mut rng = rng_for(cfg, case)
-        let a = rng.range(lo, hi)
-        let b = rng.range(lo, hi)
+        let mut t = tape_for(cfg, case)
+        let a = t.draw_int(lo, hi)
+        let b = t.draw_int(lo, hi)
         if !prop(a, b) {
             let mut sa = a
             let mut sb = b
@@ -216,12 +217,12 @@ fn shrink_ints(cfg: Config, lo: int, start: Vec<int>, prop: fn(Vec<int>) -> bool
 pub fn check_ints(cfg: Config, max_len: int, lo: int, hi: int, prop: fn(Vec<int>) -> bool) -> Report {
     let mut case = 0
     while case < cfg.cases {
-        let mut rng = rng_for(cfg, case)
-        let len = rng.range(0, max_len)
+        let mut t = tape_for(cfg, case)
+        let len = t.draw_int(0, max_len)
         let mut v: Vec<int> = Vec::new()
         let mut i = 0
         while i < len {
-            v.push(rng.range(lo, hi))
+            v.push(t.draw_int(lo, hi))
             i = i + 1
         }
         if !prop(v) {
@@ -274,12 +275,12 @@ pub fn check_string(cfg: Config, max_len: int, alphabet: string, prop: fn(string
     let simplest = strings.substring(alphabet, 0, 1)
     let mut case = 0
     while case < cfg.cases {
-        let mut rng = rng_for(cfg, case)
-        let len = rng.range(0, max_len)
+        let mut t = tape_for(cfg, case)
+        let len = t.draw_int(0, max_len)
         let mut s = ""
         let mut i = 0
         while i < len {
-            let at = rng.below(letters)
+            let at = t.draw_choice(letters)
             s = s + strings.substring(alphabet, at, at + 1)
             i = i + 1
         }

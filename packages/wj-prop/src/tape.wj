@@ -1,0 +1,144 @@
+use crate::rng::new_rng
+use crate::rng::Rng
+
+/// The widest draw: a range may span at most 7 bytes (2^56 - 1 values), so every draw fits an `int`.
+const MAX_DRAW_BYTES: int = 7
+
+/// A growable byte tape with a read cursor. Every value a property test sees is decoded from the tape, so a run is
+/// fully described by its bytes. A tape is in one of two modes:
+/// - generating (`tape_from_seed`): a byte past the end is drawn from a seeded PCG32 stream and appended;
+/// - replaying (`tape_replaying`): the bytes are fixed, and a read past the end yields 0 and sets `overran`.
+///
+/// Each draw records a span (the start and length of the bytes it consumed) so a shrinker can act on whole values.
+/// Bytes are stored as `int` values in `0..=255`. A smaller byte decodes to a smaller value (bytes are big-endian,
+/// and `0` decodes to the lower bound of a range), so lowering bytes lowers the generated value.
+pub struct Tape {
+    bytes: Vec<int>,
+    pos: int,
+    span_starts: Vec<int>,
+    span_lens: Vec<int>,
+    rng: Rng,
+    generating: bool,
+    overrun: bool,
+}
+
+/// A generating tape. `seed` picks the starting point and `stream` the sequence of the underlying PCG32 source,
+/// so the same pair always produces the same bytes.
+pub fn tape_from_seed(seed: int, stream: int) -> Tape {
+    Tape {
+        bytes: Vec::new(),
+        pos: 0,
+        span_starts: Vec::new(),
+        span_lens: Vec::new(),
+        rng: new_rng(seed, stream),
+        generating: true,
+        overrun: false,
+    }
+}
+
+/// A replaying tape over fixed bytes. Every byte must be in `0..=255`.
+pub fn tape_replaying(bytes: Vec<int>) -> Tape {
+    for b in bytes {
+        assert(b >= 0 && b <= 255, "a tape byte must be in 0..=255, got ${b}")
+    }
+    Tape {
+        bytes: bytes,
+        pos: 0,
+        span_starts: Vec::new(),
+        span_lens: Vec::new(),
+        rng: new_rng(0, 0),
+        generating: false,
+        overrun: false,
+    }
+}
+
+impl Tape {
+    /// The next byte, advancing the cursor.
+    fn next_byte(self) -> int {
+        let at = self.pos
+        self.pos = at + 1
+        if at < self.bytes.len() as int {
+            return self.bytes[at]
+        }
+        if self.generating {
+            let b = self.rng.below(256)
+            self.bytes.push(b)
+            return b
+        }
+        self.overrun = true
+        0
+    }
+
+    /// Uniform-ish value in `lo..=hi`, taken from the fewest bytes that cover the range (big-endian, reduced
+    /// modulo the range size, so a range that is not a power of 256 is very slightly biased). A byte string of
+    /// zeros decodes to `lo`. A range of one value consumes no bytes. A range wider than 2^56 values is refused.
+    pub fn draw_int(self, lo: int, hi: int) -> int {
+        assert(hi >= lo, "draw_int needs lo <= hi, got ${lo}..=${hi}")
+        let span = hi - lo
+        if span == 0 {
+            return lo
+        }
+        let mut width = 1
+        let mut cap = 256
+        while cap <= span {
+            cap = cap * 256
+            width = width + 1
+            assert(width <= MAX_DRAW_BYTES, "draw_int range ${lo}..=${hi} is wider than ${MAX_DRAW_BYTES} bytes")
+        }
+        let start = self.pos
+        let mut raw = 0
+        let mut i = 0
+        while i < width {
+            raw = raw * 256 + self.next_byte()
+            i = i + 1
+        }
+        self.span_starts.push(start)
+        self.span_lens.push(width)
+        lo + raw % (span + 1)
+    }
+
+    /// One bit of one byte: an even byte (including 0) is `false`, an odd byte is `true`.
+    pub fn draw_bool(self) -> bool {
+        self.draw_int(0, 1) == 1
+    }
+
+    /// An index in `0..n`. `n` must be positive.
+    pub fn draw_choice(self, n: int) -> int {
+        assert(n > 0, "draw_choice needs n > 0, got ${n}")
+        self.draw_int(0, n - 1)
+    }
+
+    /// Every byte consumed or recorded so far (a copy).
+    pub fn bytes(self) -> Vec<int> {
+        let mut out: Vec<int> = Vec::new()
+        for b in self.bytes {
+            out.push(b)
+        }
+        out
+    }
+
+    /// Bytes consumed so far.
+    pub fn position(self) -> int {
+        self.pos
+    }
+
+    /// How many draws have recorded a span.
+    pub fn span_count(self) -> int {
+        self.span_starts.len() as int
+    }
+
+    /// Where draw `i` started on the tape.
+    pub fn span_start(self, i: int) -> int {
+        self.span_starts[i]
+    }
+
+    /// How many bytes draw `i` consumed.
+    pub fn span_len(self, i: int) -> int {
+        self.span_lens[i]
+    }
+
+    /// True when a replaying tape was read past its last byte (the missing bytes read as 0).
+    pub fn overran(self) -> bool {
+        self.overrun
+    }
+}
