@@ -1,8 +1,8 @@
 use crate::rng::new_rng
 use crate::rng::Rng
 
-/// The widest draw: a range may span at most 7 bytes (2^56 - 1 values), so every draw fits an `int`.
-const MAX_DRAW_BYTES: int = 7
+/// The widest draw: `hi - lo` may be at most 2^56 - 1 (2^56 values, 7 bytes), so every draw fits an `int`.
+const MAX_DRAW_SPAN: int = 72057594037927935
 
 /// A growable byte tape with a read cursor. Every value a property test sees is decoded from the tape, so a run is
 /// fully described by its bytes. A tape is in one of two modes:
@@ -69,35 +69,55 @@ impl Tape {
         0
     }
 
-    /// Uniform-ish value in `lo..=hi`, taken from the fewest bytes that cover the range (big-endian, reduced
-    /// modulo the range size, so a range that is not a power of 256 is very slightly biased). A byte string of
-    /// zeros decodes to `lo`. A range of one value consumes no bytes. A range wider than 2^56 values is refused.
+    /// A uniform value in `lo..=hi`. The draw reads the fewest whole bytes that hold the bits `hi - lo` needs
+    /// (big-endian) and keeps only the top bits it needs. When that value is over `hi - lo`, it is rejected and the
+    /// draw reads fresh bytes, as Hypothesis does, so there is no modulo bias. Keeping the top bits means that, among
+    /// byte strings accepted on the first read, a larger one never decodes to a smaller value. Zeros decode to `lo`.
+    ///
+    /// When a replaying tape runs out during a redraw, the missing bytes read as 0 (and `overran` is set), which is
+    /// always accepted, so the draw returns `lo`. A generating tape never runs out.
+    ///
+    /// One span is recorded per draw. It covers every byte the draw read, rejected attempts included.
+    /// A range of one value consumes no bytes. A range spanning more than 2^56 - 1 (`hi - lo`) is refused.
     pub fn draw_int(self, lo: int, hi: int) -> int {
         assert(hi >= lo, "draw_int needs lo <= hi, got ${lo}..=${hi}")
+        // Checked before subtracting, so a range as wide as the whole int type gets this message, not an overflow.
+        assert(lo >= 0 || hi <= lo + MAX_DRAW_SPAN, "draw_int range ${lo}..=${hi} spans more than 2^56 - 1")
         let span = hi - lo
+        assert(span <= MAX_DRAW_SPAN, "draw_int range ${lo}..=${hi} spans more than 2^56 - 1")
         if span == 0 {
             return lo
         }
-        let mut width = 1
-        let mut cap = 256
-        while cap <= span {
-            cap = cap * 256
-            width = width + 1
-            assert(width <= MAX_DRAW_BYTES, "draw_int range ${lo}..=${hi} is wider than ${MAX_DRAW_BYTES} bytes")
+        let mut bits = 0
+        let mut rest = span
+        while rest > 0 {
+            rest = rest / 2
+            bits = bits + 1
+        }
+        let width = (bits + 7) / 8
+        let mut drop = 1
+        let mut extra = width * 8 - bits
+        while extra > 0 {
+            drop = drop * 2
+            extra = extra - 1
         }
         let start = self.pos
-        let mut raw = 0
-        let mut i = 0
-        while i < width {
-            raw = raw * 256 + self.next_byte()
-            i = i + 1
+        let mut value = span + 1
+        while value > span {
+            let mut raw = 0
+            let mut i = 0
+            while i < width {
+                raw = raw * 256 + self.next_byte()
+                i = i + 1
+            }
+            value = raw / drop
         }
         self.span_starts.push(start)
-        self.span_lens.push(width)
-        lo + raw % (span + 1)
+        self.span_lens.push(self.pos - start)
+        lo + value
     }
 
-    /// One bit of one byte: an even byte (including 0) is `false`, an odd byte is `true`.
+    /// The top bit of one byte: a byte below 128 (including 0) is `false`, 128 and above is `true`.
     pub fn draw_bool(self) -> bool {
         self.draw_int(0, 1) == 1
     }
