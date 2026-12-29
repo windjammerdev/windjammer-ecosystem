@@ -1,0 +1,303 @@
+// `zip::list` and `zip::read_entry`: reading one entry without inflating the rest of the archive.
+// Archives that `zip::write` cannot produce (deflate, wrong declarations) are assembled by `craft`.
+use crate::bytes::append
+use crate::bytes::crc32
+use crate::bytes::from_hex
+use crate::bytes::hex
+use crate::bytes::put_u16
+use crate::bytes::put_u32
+use crate::bytes::utf8
+use crate::entry::file
+use crate::entry::Entry
+use crate::zip
+use crate::zip::ZipEntryInfo
+
+const MEGABYTE: int = 1048576
+
+struct Part {
+    name: string,
+    method: int,
+    payload: Vec<u8>,
+    crc: int,
+    declared: int,
+    zip64_local: bool,
+}
+
+fn part(name: string, method: int, payload: Vec<u8>, crc: int, declared: int) -> Part {
+    Part { name: name, method: method, payload: payload, crc: crc, declared: declared, zip64_local: false }
+}
+
+fn stored(name: string, payload: Vec<u8>) -> Part {
+    part(name, 0, payload, crc32(payload), payload.len() as int)
+}
+
+/// 1280 bytes of 'a', and the 12-byte raw deflate stream zlib makes of them.
+fn letters() -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new()
+    let mut i = 0
+    while i < 1280 {
+        out.push(97)
+        i = i + 1
+    }
+    out
+}
+
+fn squashed() -> Vec<u8> {
+    from_hex("4b4c1c05a360148c82910900")
+}
+
+fn craft(parts: Vec<Part>) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new()
+    let mut central: Vec<u8> = Vec::new()
+    let mut count = 0
+    for p in parts {
+        let name = utf8(p.name)
+        let csize = p.payload.len() as int
+        let offset = out.len() as int
+        out = put_u32(out, 67324752)
+        out = put_u16(out, 20)
+        out = put_u16(out, 0)
+        out = put_u16(out, p.method)
+        out = put_u32(out, 0)
+        out = put_u32(out, p.crc)
+        out = put_u32(out, if p.zip64_local { 4294967295 } else { csize })
+        out = put_u32(out, if p.zip64_local { 4294967295 } else { p.declared })
+        out = put_u16(out, name.len() as int)
+        out = put_u16(out, if p.zip64_local { 20 } else { 0 })
+        out = append(out, name)
+        if p.zip64_local {
+            out = put_u16(out, 1)
+            out = put_u16(out, 16)
+            out = put_u32(out, p.declared)
+            out = put_u32(out, 0)
+            out = put_u32(out, csize)
+            out = put_u32(out, 0)
+        }
+        out = append(out, p.payload)
+        central = put_u32(central, 33639248)
+        central = put_u16(central, 20)
+        central = put_u16(central, 20)
+        central = put_u16(central, 0)
+        central = put_u16(central, p.method)
+        central = put_u32(central, 0)
+        central = put_u32(central, p.crc)
+        central = put_u32(central, csize)
+        central = put_u32(central, p.declared)
+        central = put_u16(central, name.len() as int)
+        central = put_u32(central, 0)
+        central = put_u32(central, 0)
+        central = put_u32(central, 0)
+        central = put_u32(central, offset)
+        central = append(central, name)
+        count = count + 1
+    }
+    let cd_offset = out.len() as int
+    let cd_size = central.len() as int
+    out = append(out, central)
+    out = put_u32(out, 101010256)
+    out = put_u32(out, 0)
+    out = put_u16(out, count)
+    out = put_u16(out, count)
+    out = put_u32(out, cd_size)
+    out = put_u32(out, cd_offset)
+    put_u16(out, 0)
+}
+
+fn one(p: Part) -> Vec<u8> {
+    let mut parts: Vec<Part> = Vec::new()
+    parts.push(p)
+    craft(parts)
+}
+
+fn two(a: Part, b: Part) -> Vec<u8> {
+    let mut parts: Vec<Part> = Vec::new()
+    parts.push(a)
+    parts.push(b)
+    craft(parts)
+}
+
+fn infos_of(r: Result<Vec<ZipEntryInfo>, string>) -> Vec<ZipEntryInfo> {
+    match r {
+        Ok(v) => v,
+        Err(e) => {
+            assert(false, "unexpected error: ${e}")
+            Vec::new()
+        },
+    }
+}
+
+/// The entry's bytes as hex, or `error: <message>`.
+fn outcome(r: Result<Vec<u8>, string>) -> string {
+    match r {
+        Ok(b) => hex(b),
+        Err(e) => "error: ${e}",
+    }
+}
+
+fn list_error(r: Result<Vec<ZipEntryInfo>, string>) -> string {
+    match r {
+        Ok(_) => "ok",
+        Err(e) => e,
+    }
+}
+
+fn read_all_error(r: Result<Vec<Entry>, string>) -> string {
+    match r {
+        Ok(_) => "ok",
+        Err(e) => e,
+    }
+}
+
+fn written(entries: Vec<Entry>) -> Vec<u8> {
+    match zip::write(entries) {
+        Ok(b) => b,
+        Err(e) => {
+            assert(false, "unexpected error: ${e}")
+            Vec::new()
+        },
+    }
+}
+
+fn read_one(data: Vec<u8>, name: string) -> string {
+    outcome(zip::read_entry(data, name, MEGABYTE))
+}
+
+@test
+fn test_crc32_known_value() {
+    // The CRC-32 check value, 0xCBF43926.
+    assert_eq(crc32(utf8("123456789")), 3421780262)
+}
+
+@test
+fn test_stored_entries_round_trip() {
+    let mut entries: Vec<Entry> = Vec::new()
+    entries.push(file("z.txt", utf8("last letter")))
+    entries.push(file("a/b.bin", from_hex("00 01 02 ff")))
+    entries.push(file("empty", Vec::new()))
+    let data = written(entries)
+    let infos = infos_of(zip::list(data))
+    assert_eq(infos.len(), 3)
+    assert_eq(infos[0].name, "z.txt")
+    assert_eq(infos[1].name, "a/b.bin")
+    assert_eq(infos[2].name, "empty")
+    assert_eq(infos[0].method, 0)
+    assert_eq(infos[0].compressed_size, 11)
+    assert_eq(infos[0].uncompressed_size, 11)
+    assert_eq(infos[0].crc32, crc32(utf8("last letter")))
+    assert_eq(infos[0].local_header_offset, 0)
+    assert(!infos[0].is_dir, "a file")
+    assert_eq(read_one(data, "a/b.bin"), "000102ff")
+    assert_eq(read_one(data, "z.txt"), hex(utf8("last letter")))
+    assert_eq(read_one(data, "empty"), "")
+}
+
+@test
+fn test_deflate_and_stored_entries_round_trip() {
+    let data = two(part("big", 8, squashed(), crc32(letters()), 1280), stored("small", utf8("hi")))
+    let infos = infos_of(zip::list(data))
+    assert_eq(infos.len(), 2)
+    assert_eq(infos[0].name, "big")
+    assert_eq(infos[0].method, 8)
+    assert_eq(infos[0].compressed_size, 12)
+    assert_eq(infos[0].uncompressed_size, 1280)
+    assert_eq(infos[1].name, "small")
+    assert_eq(read_one(data, "big"), hex(letters()))
+    assert_eq(read_one(data, "small"), "6869")
+    // The limit is inclusive.
+    assert_eq(outcome(zip::read_entry(data, "small", 2)), "6869")
+    assert_eq(outcome(zip::read_entry(data, "small", 1)), "error: entry 'small' exceeds the limit of 1 bytes")
+    assert_eq(read_all_error(zip::read(data)), "ok")
+}
+
+@test
+fn test_zip64_extra_in_local_header_is_accepted() {
+    let p = Part { name: "a.npy", method: 8, payload: squashed(), crc: crc32(letters()), declared: 1280, zip64_local: true }
+    assert_eq(read_one(one(p), "a.npy"), hex(letters()))
+}
+
+@test
+fn test_repeated_name_reads_the_last_entry() {
+    let data = two(stored("a", utf8("old")), stored("a", utf8("new")))
+    assert_eq(read_one(data, "a"), hex(utf8("new")))
+}
+
+@test
+fn test_mutation_lying_declared_size_is_refused() {
+    let data = one(part("big", 8, squashed(), crc32(letters()), 100))
+    assert_eq(read_one(data, "big"), "error: output exceeds the size limit")
+}
+
+@test
+fn test_mutation_crc_mismatch_is_refused() {
+    // One payload byte flipped ("hello" -> "jello"), then a wrong stored CRC-32 on a deflate entry.
+    let flipped = one(part("a", 0, utf8("jello"), crc32(utf8("hello")), 5))
+    assert_eq(read_one(flipped, "a"), "error: CRC-32 mismatch for 'a'")
+    let wrong = one(part("big", 8, squashed(), crc32(letters()) ^ 1, 1280))
+    assert_eq(read_one(wrong, "big"), "error: CRC-32 mismatch for 'big'")
+}
+
+@test
+fn test_mutation_missing_name_is_refused() {
+    let data = one(stored("present.txt", utf8("x")))
+    assert_eq(read_one(data, "absent.txt"), "error: no entry named 'absent.txt'")
+}
+
+@test
+fn test_mutation_list_does_not_inflate() {
+    // 0x07 opens a block of the reserved type, so inflating this entry must fail.
+    let data = one(part("broken", 8, from_hex("07"), 0, 100))
+    let infos = infos_of(zip::list(data))
+    assert_eq(infos.len(), 1)
+    assert_eq(infos[0].compressed_size, 1)
+    assert_eq(infos[0].uncompressed_size, 100)
+    assert_eq(read_one(data, "broken"), "error: invalid deflate block type")
+}
+
+@test
+fn test_mutation_declared_size_over_limit_refused_before_allocating() {
+    // 0xFFFFFFFE is the largest size a plain zip can declare; 0xFFFFFFFF marks zip64.
+    let data = one(part("huge", 8, squashed(), crc32(letters()), 4294967294))
+    assert_eq(read_one(data, "huge"), "error: entry 'huge' exceeds the limit of 1048576 bytes")
+    assert_eq(read_all_error(zip::read_limited(data, MEGABYTE)), "archive contents exceed the limit of 1048576 bytes")
+    let marker = one(part("huge", 8, squashed(), crc32(letters()), 4294967295))
+    assert_eq(read_one(marker, "huge"), "error: zip64 is not supported")
+    assert_eq(read_all_error(zip::read_limited(marker, MEGABYTE)), "zip64 is not supported")
+}
+
+@test
+fn test_mutation_total_over_limit_refused_before_inflating() {
+    // The first entry cannot be inflated; the limit is broken only by the second.
+    let data = two(part("broken", 8, from_hex("07"), 0, 10), part("huge", 0, utf8("x"), 0, 2000000))
+    assert_eq(read_all_error(zip::read_limited(data, MEGABYTE)), "archive contents exceed the limit of 1048576 bytes")
+}
+
+@test
+fn test_mutation_local_header_disagreement_is_refused() {
+    // The local header starts the archive; byte 22 is the low byte of its uncompressed size.
+    let mut data = one(stored("a", utf8("hello")))
+    data[22] = 6
+    assert_eq(read_one(data, "a"), "error: local header of 'a' disagrees with the central directory")
+    // Byte 30 is the local header's copy of the name.
+    let mut renamed = one(stored("a", utf8("hello")))
+    renamed[30] = 98
+    assert_eq(read_one(renamed, "a"), "error: local header of 'a' disagrees with the central directory")
+}
+
+@test
+fn test_mutation_offsets_outside_the_archive_are_refused() {
+    // One stored entry "a" holding "hello": the central record starts at 36, the end record at 83.
+    let good = one(stored("a", utf8("hello")))
+    assert_eq(good.len(), 105)
+    let mut long_data = one(stored("a", utf8("hello")))
+    long_data[36 + 20] = 200
+    assert_eq(list_error(zip::list(long_data)), "entry 'a' runs past the end of the archive")
+    let mut far_header = one(stored("a", utf8("hello")))
+    far_header[36 + 42] = 200
+    assert_eq(list_error(zip::list(far_header)), "corrupt local header for 'a'")
+    let mut far_directory = one(stored("a", utf8("hello")))
+    far_directory[83 + 16] = 200
+    assert_eq(list_error(zip::list(far_directory)), "corrupt central directory: it does not fit inside the archive")
+    let mut long_name = one(stored("a", utf8("hello")))
+    long_name[36 + 28] = 200
+    assert_eq(list_error(zip::list(long_name)), "corrupt central directory")
+}

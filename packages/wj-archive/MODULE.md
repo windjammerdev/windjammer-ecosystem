@@ -9,7 +9,7 @@ Read and write tar and zip archives in memory.
 
 ## Layout
 - `src/tar.wj`, `src/zip.wj`, `src/inflate.wj`, `src/bytes.wj`, `src/entry.wj`.
-- `tests/oracle_test.wj` (Python tarfile, zipfile, zlib), `tests/safety_test.wj`.
+- `tests/oracle_test.wj` (Python tarfile, zipfile, zlib), `tests/safety_test.wj`, `tests/zip_entry_test.wj` (`zip::list`, `zip::read_entry`).
 
 ## Invariants
 - Pure: no I/O, no capabilities. Names are validated on write and on read.

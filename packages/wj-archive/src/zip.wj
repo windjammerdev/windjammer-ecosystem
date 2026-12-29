@@ -144,22 +144,45 @@ fn find_eocd(data: Vec<u8>) -> Result<int, string> {
     Err("end of central directory not found")
 }
 
-/// Read a zip archive: stored and deflated entries, UTF-8 or ASCII names. Encrypted entries, zip64, other
-/// compression methods, unsafe names, CRC or size mismatches and totals over `max_total` bytes are errors.
-pub fn read_limited(data: Vec<u8>, max_total: int) -> Result<Vec<Entry>, string> {
+/// What the central directory says about one entry. The sizes and CRC-32 are declarations by the archive:
+/// `read_entry` and `read_limited` check the data against them.
+pub struct ZipEntryInfo {
+    /// The name as stored; a directory ends with `/`.
+    pub name: string,
+    /// 0 stored, 8 deflate.
+    pub method: int,
+    pub compressed_size: int,
+    pub uncompressed_size: int,
+    pub crc32: int,
+    pub local_header_offset: int,
+    pub is_dir: bool,
+}
+
+/// One central directory record: the public description plus what only a full read needs.
+struct Record {
+    info: ZipEntryInfo,
+    mode: int,
+    mtime: int,
+}
+
+fn directory(data: Vec<u8>) -> Result<Vec<Record>, string> {
     let eocd = find_eocd(data)?
     let count = bytes::get_u16(data, eocd + 10)
+    let cd_size = bytes::get_u32(data, eocd + 12)
     let cd_offset = bytes::get_u32(data, eocd + 16)
-    if cd_offset == 4294967295 || count == 65535 {
+    if cd_offset == 4294967295 || cd_size == 4294967295 || count == 65535 {
         return Err("zip64 is not supported")
     }
+    let cd_end = cd_offset + cd_size
+    if cd_end > eocd {
+        return Err("corrupt central directory: it does not fit inside the archive")
+    }
     let n = data.len() as int
-    let mut entries: Vec<Entry> = Vec::new()
+    let mut records: Vec<Record> = Vec::new()
     let mut at = cd_offset
-    let mut total = 0
     let mut i = 0
     while i < count {
-        if at + 46 > n || bytes::get_u32(data, at) != 33639248 {
+        if at + 46 > cd_end || bytes::get_u32(data, at) != 33639248 {
             return Err("corrupt central directory")
         }
         let flags = bytes::get_u16(data, at + 8)
@@ -174,7 +197,7 @@ pub fn read_limited(data: Vec<u8>, max_total: int) -> Result<Vec<Entry>, string>
         let clen = bytes::get_u16(data, at + 32)
         let attr = bytes::get_u32(data, at + 38)
         let local = bytes::get_u32(data, at + 42)
-        if at + 46 + nlen > n {
+        if at + 46 + nlen + elen + clen > cd_end {
             return Err("corrupt central directory")
         }
         let name = bytes::text(bytes::slice(data, at + 46, at + 46 + nlen))?
@@ -192,31 +215,142 @@ pub fn read_limited(data: Vec<u8>, max_total: int) -> Result<Vec<Entry>, string>
         if !entry::is_safe_path(clean) {
             return Err("unsafe entry name '${name}'")
         }
-        total = total + usize
-        if total > max_total {
-            return Err("archive contents exceed the limit of ${max_total} bytes")
-        }
-        if local + 30 > n || bytes::get_u32(data, local) != 67324752 {
+        if local + 30 > n {
             return Err("corrupt local header for '${name}'")
         }
-        let lnlen = bytes::get_u16(data, local + 26)
-        let lelen = bytes::get_u16(data, local + 28)
-        let start = local + 30 + lnlen + lelen
-        if start + csize > n {
+        if local + 30 + csize > n {
             return Err("entry '${name}' runs past the end of the archive")
         }
-        let raw = bytes::slice(data, start, start + csize)
-        let body = if method == 0 { raw } else { inflate::inflate(raw, usize)? }
-        if body.len() as int != usize {
-            return Err("size mismatch for '${name}'")
-        }
-        if bytes::crc32(body) != crc {
-            return Err("CRC-32 mismatch for '${name}'")
-        }
         let unix_mode = (attr / 65536) % 4096
-        entries.push(Entry { name: clean, data: if is_dir { Vec::new() } else { body }, mode: if unix_mode == 0 { if is_dir { 493 } else { 420 } } else { unix_mode }, mtime: from_dos(dtime, ddate), is_dir: is_dir })
+        let mode = if unix_mode == 0 { if is_dir { 493 } else { 420 } } else { unix_mode }
+        let info = ZipEntryInfo { name: name, method: method, compressed_size: csize, uncompressed_size: usize, crc32: crc, local_header_offset: local, is_dir: is_dir }
+        records.push(Record { info: info, mode: mode, mtime: from_dos(dtime, ddate) })
         at = at + 46 + nlen + elen + clen
         i = i + 1
+    }
+    Ok(records)
+}
+
+/// The entries named by the central directory, in its order, without reading or inflating any entry data.
+/// Encrypted entries, zip64, other compression methods, unsafe names and offsets or lengths outside the
+/// archive are errors.
+pub fn list(data: Vec<u8>) -> Result<Vec<ZipEntryInfo>, string> {
+    let mut infos: Vec<ZipEntryInfo> = Vec::new()
+    for record in directory(data)? {
+        infos.push(record.info)
+    }
+    Ok(infos)
+}
+
+/// Offset of an entry's data, found through its local header.
+fn data_start(data: Vec<u8>, info: ZipEntryInfo) -> Result<int, string> {
+    let local = info.local_header_offset
+    if bytes::get_u32(data, local) != 67324752 {
+        return Err("corrupt local header for '${info.name}'")
+    }
+    let start = local + 30 + bytes::get_u16(data, local + 26) + bytes::get_u16(data, local + 28)
+    if start + info.compressed_size > data.len() as int {
+        return Err("entry '${info.name}' runs past the end of the archive")
+    }
+    Ok(start)
+}
+
+/// The decompressed data of one entry, never longer than its declared size, checked against its CRC-32.
+fn extract(data: Vec<u8>, info: ZipEntryInfo, start: int) -> Result<Vec<u8>, string> {
+    if info.method == 0 && info.compressed_size != info.uncompressed_size {
+        return Err("size mismatch for '${info.name}'")
+    }
+    let raw = bytes::slice(data, start, start + info.compressed_size)
+    let content = if info.method == 0 { raw } else { inflate::inflate(raw, info.uncompressed_size)? }
+    if content.len() as int != info.uncompressed_size {
+        return Err("size mismatch for '${info.name}'")
+    }
+    if bytes::crc32(content) != info.crc32 {
+        return Err("CRC-32 mismatch for '${info.name}'")
+    }
+    Ok(content)
+}
+
+/// True when the local header repeats the central directory's name, method, sizes and CRC-32. An entry
+/// written with a data descriptor (flag bit 3) carries no sizes or CRC-32 there. A size of 0xFFFFFFFF
+/// defers to the zip64 extra field, which some writers add even to small entries.
+fn local_header_agrees(data: Vec<u8>, info: ZipEntryInfo, start: int) -> bool {
+    let local = info.local_header_offset
+    let name_end = local + 30 + bytes::get_u16(data, local + 26)
+    let name_matches = match bytes::text(bytes::slice(data, local + 30, name_end)) {
+        Ok(name) => name == info.name,
+        Err(_) => false,
+    }
+    if !name_matches || bytes::get_u16(data, local + 8) != info.method {
+        return false
+    }
+    if (bytes::get_u16(data, local + 6) / 8) % 2 == 1 {
+        return true
+    }
+    let mut csize = bytes::get_u32(data, local + 18)
+    let mut usize = bytes::get_u32(data, local + 22)
+    let mut at = name_end
+    while at + 4 <= start {
+        let id = bytes::get_u16(data, at)
+        let len = bytes::get_u16(data, at + 2)
+        if id == 1 && len >= 16 && at + 20 <= start {
+            if usize == 4294967295 && bytes::get_u32(data, at + 8) == 0 {
+                usize = bytes::get_u32(data, at + 4)
+            }
+            if csize == 4294967295 && bytes::get_u32(data, at + 16) == 0 {
+                csize = bytes::get_u32(data, at + 12)
+            }
+        }
+        at = at + 4 + len
+    }
+    bytes::get_u32(data, local + 14) == info.crc32 && csize == info.compressed_size && usize == info.uncompressed_size
+}
+
+/// Read one entry by its stored name (the last one if the name repeats) and leave the others untouched.
+/// An entry declaring more than `max_bytes` is refused before anything is allocated for it. A local header
+/// that disagrees with the central directory, data longer or shorter than declared and a CRC-32 mismatch
+/// are errors.
+pub fn read_entry(data: Vec<u8>, name: string, max_bytes: int) -> Result<Vec<u8>, string> {
+    let mut found: Option<ZipEntryInfo> = None
+    for info in list(data)? {
+        if info.name == name {
+            found = Some(info)
+        }
+    }
+    match found {
+        Some(info) => {
+            if info.uncompressed_size > max_bytes {
+                return Err("entry '${name}' exceeds the limit of ${max_bytes} bytes")
+            }
+            let start = data_start(data, info)?
+            if !local_header_agrees(data, info, start) {
+                return Err("local header of '${name}' disagrees with the central directory")
+            }
+            extract(data, info, start)
+        },
+        None => Err("no entry named '${name}'"),
+    }
+}
+
+/// Read a zip archive: stored and deflated entries, UTF-8 or ASCII names. Encrypted entries, zip64, other
+/// compression methods, unsafe names, CRC or size mismatches and totals over `max_total` bytes are errors.
+/// The declared sizes are totaled and checked against `max_total` before anything is inflated.
+pub fn read_limited(data: Vec<u8>, max_total: int) -> Result<Vec<Entry>, string> {
+    let records = directory(data)?
+    let mut total = 0
+    for record in records {
+        total = total + record.info.uncompressed_size
+    }
+    if total > max_total {
+        return Err("archive contents exceed the limit of ${max_total} bytes")
+    }
+    let mut entries: Vec<Entry> = Vec::new()
+    for record in records {
+        let info = record.info
+        let start = data_start(data, info)?
+        let content = extract(data, info, start)?
+        let clean = if info.is_dir { strings.substring(info.name, 0, strings.len(info.name) - 1) } else { info.name }
+        entries.push(Entry { name: clean, data: if info.is_dir { Vec::new() } else { content }, mode: record.mode, mtime: record.mtime, is_dir: info.is_dir })
     }
     Ok(entries)
 }
