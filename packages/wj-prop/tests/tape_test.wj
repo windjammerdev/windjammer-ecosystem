@@ -1,0 +1,178 @@
+use crate::rng::new_rng
+use crate::tape::tape_from_seed
+use crate::tape::tape_replaying
+
+const B0: int = 0
+const B1: int = 1
+const B2: int = 2
+const B5: int = 5
+const B255: int = 255
+const HI_1: int = 255
+const HI_2: int = 256
+const HI_14: int = 14
+const HI_200: int = 200
+const HI_65535: int = 65535
+const HI_BIG: int = 1000000000
+const HI_MIX: int = 1000000
+const LO_NEG: int = -10
+const HI_POS: int = 10
+const N_DRAWS: int = 12
+
+@test
+fn test_a_generating_tape_is_the_seeded_pcg_byte_stream() {
+    let mut t = tape_from_seed(42, 54)
+    let mut r = new_rng(42, 54)
+    let mut i = 0
+    while i < 20 {
+        assert_eq(t.draw_int(B0, HI_1), r.below(256))
+        i = i + 1
+    }
+    assert_eq(t.bytes().len(), 20)
+    assert_eq(t.position(), 20)
+}
+
+@test
+fn test_the_same_seed_and_stream_give_the_same_tape_and_others_differ() {
+    let mut a = tape_from_seed(7, 1)
+    let mut b = tape_from_seed(7, 1)
+    let mut c = tape_from_seed(7, 2)
+    let mut i = 0
+    let mut differs = false
+    while i < N_DRAWS {
+        let x = a.draw_int(B0, HI_BIG)
+        assert_eq(b.draw_int(B0, HI_BIG), x)
+        if c.draw_int(B0, HI_BIG) != x {
+            differs = true
+        }
+        i = i + 1
+    }
+    assert(differs, "a different stream must give different draws")
+}
+
+@test
+fn test_replaying_the_recorded_bytes_gives_the_same_values_and_spans() {
+    let mut g = tape_from_seed(2026, 3)
+    let a = g.draw_int(LO_NEG, HI_POS)
+    let b = g.draw_int(B0, HI_BIG)
+    let c = g.draw_bool()
+    let d = g.draw_choice(B5)
+    let e = g.draw_int(B0, HI_MIX)
+    let mut r = tape_replaying(g.bytes())
+    assert_eq(r.draw_int(LO_NEG, HI_POS), a)
+    assert_eq(r.draw_int(B0, HI_BIG), b)
+    assert_eq(r.draw_bool(), c)
+    assert_eq(r.draw_choice(B5), d)
+    assert_eq(r.draw_int(B0, HI_MIX), e)
+    assert(!r.overran(), "an exact replay never reads past the end")
+    assert_eq(r.span_count(), g.span_count())
+    let mut i = 0
+    while i < g.span_count() {
+        assert_eq(r.span_start(i), g.span_start(i))
+        assert_eq(r.span_len(i), g.span_len(i))
+        i = i + 1
+    }
+}
+
+@test
+fn test_draws_stay_inside_their_range() {
+    let mut t = tape_from_seed(99, 0)
+    let mut i = 0
+    while i < 500 {
+        let n = t.draw_int(LO_NEG, HI_POS)
+        assert(n >= LO_NEG && n <= HI_POS, "draw ${n} escaped ${LO_NEG}..=${HI_POS}")
+        let k = t.draw_choice(B5)
+        assert(k >= 0 && k < B5, "choice ${k} escaped 0..5")
+        i = i + 1
+    }
+}
+
+@test
+fn test_zero_bytes_decode_to_the_lower_bound() {
+    let mut t = tape_replaying([0, 0, 0, 0, 0, 0, 0, 0])
+    assert_eq(t.draw_int(LO_NEG, HI_POS), LO_NEG)
+    assert_eq(t.draw_int(B5, HI_BIG), B5)
+    assert_eq(t.draw_bool(), false)
+    assert_eq(t.draw_choice(B5), 0)
+}
+
+@test
+fn test_bytes_are_big_endian_and_an_over_range_value_is_redrawn() {
+    let mut t = tape_replaying([1, 0, 255, 255, 255, 144])
+    assert_eq(t.draw_int(B0, HI_65535), 256)
+    assert_eq(t.draw_int(B0, HI_65535), 65535)
+    // 5..=14 needs 4 bits: 255 keeps 15, which is over the span of 9, so the draw reads 144 and keeps 9.
+    assert_eq(t.draw_int(B5, HI_14), HI_14)
+    assert_eq(t.span_len(2), 2)
+    assert(!t.overran(), "the redraw found its byte")
+}
+
+@test
+fn test_a_range_uses_the_fewest_bytes_that_cover_it() {
+    let mut t = tape_replaying([9, 9, 9, 9, 9, 9, 9, 9, 9, 9])
+    let _ = t.draw_int(B0, HI_1)
+    assert_eq(t.position(), 1)
+    let _ = t.draw_int(B0, HI_2)
+    assert_eq(t.position(), 3)
+    let _ = t.draw_int(B0, HI_BIG)
+    assert_eq(t.position(), 7)
+    let _ = t.draw_int(B5, B5)
+    assert_eq(t.position(), 7)
+    assert_eq(t.span_count(), 3)
+    assert_eq(t.span_start(0), 0)
+    assert_eq(t.span_len(0), 1)
+    assert_eq(t.span_start(1), 1)
+    assert_eq(t.span_len(1), 2)
+    assert_eq(t.span_start(2), 3)
+    assert_eq(t.span_len(2), 4)
+}
+
+@test
+fn test_draw_bool_follows_the_top_bit_of_the_byte() {
+    let mut t = tape_replaying([0, 127, 128, 255])
+    assert_eq(t.draw_bool(), false)
+    assert_eq(t.draw_bool(), false)
+    assert_eq(t.draw_bool(), true)
+    assert_eq(t.draw_bool(), true)
+}
+
+@test
+fn test_a_replay_past_the_end_reads_zeros_and_says_so() {
+    let mut t = tape_replaying([200])
+    assert_eq(t.draw_int(B0, HI_1), 200)
+    assert(!t.overran(), "all bytes were present")
+    assert_eq(t.draw_int(B5, HI_14), B5)
+    assert(t.overran(), "the second draw had no bytes")
+    assert_eq(t.bytes().len(), 1)
+}
+
+@test
+fn test_every_one_byte_tape_decodes_each_value_at_most_once() {
+    let mut hits: Vec<int> = Vec::new()
+    let mut v = 0
+    while v <= HI_200 {
+        hits.push(0)
+        v = v + 1
+    }
+    let mut b = 0
+    while b <= B255 {
+        let mut t = tape_replaying([b])
+        let n = t.draw_int(B0, HI_200)
+        if !t.overran() {
+            hits[n] = hits[n] + 1
+        }
+        b = b + 1
+    }
+    let mut k = 0
+    while k <= HI_200 {
+        assert(hits[k] <= 1, "value ${k} decoded from ${hits[k]} one-byte tapes; a uniform draw allows one")
+        k = k + 1
+    }
+}
+
+@test
+fn test_a_redraw_past_the_end_reads_zeros_and_returns_the_lower_bound() {
+    let mut t = tape_replaying([B255])
+    assert_eq(t.draw_int(B5, HI_14), B5)
+    assert(t.overran(), "the redraw had no bytes")
+    assert_eq(t.span_len(0), 2)
+}
