@@ -1,0 +1,455 @@
+//! Read NumPy `.npy` arrays (format versions 1.0, 2.0 and 3.0) from byte slices, without touching the file system.
+//! Only C-order, little-endian arrays of a fixed set of numeric dtypes are read. Malformed, truncated or oversized
+//! input is reported as an `Err`; no function panics on bad bytes.
+
+use std::encoding
+use std::strings
+
+// A dimension above this is refused while the header is parsed, so that digit accumulation cannot overflow.
+const MAX_DIMENSION: int = 1000000000000000
+
+// Header text longer than this many bytes is refused. Real headers are a few hundred bytes (the dict padded to a
+// 64-byte boundary), so this leaves wide margin while bounding the work done on untrusted input.
+const MAX_HEADER_BYTES: int = 10000
+
+/// The three entries of the header dictionary.
+pub struct Header {
+    pub descr: string,
+    pub fortran_order: bool,
+    pub shape: Vec<int>,
+}
+
+/// An array read from a `.npy` file.
+pub struct NpyArray {
+    /// The `descr` string from the header, such as `<f4` or `|u1`.
+    pub dtype: string,
+    /// Dimensions, outermost first. Empty for a scalar.
+    pub shape: Vec<int>,
+    /// The raw little-endian payload in C order.
+    pub data: Vec<u8>,
+}
+
+// A parsed value and the position just after it.
+struct Text {
+    value: string,
+    end: int,
+}
+
+struct Flag {
+    value: bool,
+    end: int,
+}
+
+struct Number {
+    value: int,
+    end: int,
+}
+
+struct Dims {
+    value: Vec<int>,
+    end: int,
+}
+
+// The byte at `i`, or -1 past the end.
+fn byte_at(b: Vec<u8>, i: int) -> int {
+    if i < (b.len() as int) {
+        return b[i] as int
+    }
+    -1
+}
+
+fn skip_space(b: Vec<u8>, from: int) -> int {
+    let mut i = from
+    while byte_at(b, i) == 32 || byte_at(b, i) == 9 || byte_at(b, i) == 10 || byte_at(b, i) == 13 {
+        i = i + 1
+    }
+    i
+}
+
+fn slice(data: Vec<u8>, from: int, to: int) -> Vec<u8> {
+    let total = data.len() as int
+    let mut out: Vec<u8> = []
+    let mut i = from
+    while i < to && i < total {
+        out.push(data[i])
+        i = i + 1
+    }
+    out
+}
+
+// A quoted string without escapes.
+fn read_string(b: Vec<u8>, from: int) -> Result<Text, string> {
+    let quote = byte_at(b, from)
+    if quote != 39 && quote != 34 {
+        return Err("malformed header: expected a quoted string")
+    }
+    let mut i = from + 1
+    while byte_at(b, i) != quote {
+        if byte_at(b, i) < 0 {
+            return Err("malformed header: unterminated string")
+        }
+        if byte_at(b, i) == 92 {
+            return Err("malformed header: escape sequences are not supported")
+        }
+        i = i + 1
+    }
+    match encoding.utf8_decode(slice(b, from + 1, i)) {
+        Ok(t) => Ok(Text { value: t, end: i + 1 }),
+        Err(_) => Err("malformed header: string is not valid UTF-8"),
+    }
+}
+
+fn matches_at(b: Vec<u8>, from: int, word: string) -> bool {
+    let mut i = from
+    for c in word.bytes() {
+        if byte_at(b, i) != (c as int) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+fn read_bool(b: Vec<u8>, from: int) -> Result<Flag, string> {
+    if matches_at(b, from, "True") {
+        return Ok(Flag { value: true, end: from + 4 })
+    }
+    if matches_at(b, from, "False") {
+        return Ok(Flag { value: false, end: from + 5 })
+    }
+    Err("malformed header: fortran_order must be True or False")
+}
+
+fn read_int(b: Vec<u8>, from: int) -> Result<Number, string> {
+    let mut i = from
+    let mut value = 0
+    while byte_at(b, i) >= 48 && byte_at(b, i) <= 57 {
+        value = value * 10 + (byte_at(b, i) - 48)
+        if value > MAX_DIMENSION {
+            return Err("shape dimension is too large")
+        }
+        i = i + 1
+    }
+    if i == from {
+        return Err("malformed header: expected a non-negative integer in shape")
+    }
+    Ok(Number { value: value, end: i })
+}
+
+// A tuple of integers: `()`, `(5,)`, `(2, 3)` or `(2, 3,)`. `(5)` is an integer in Python, not a tuple.
+fn read_shape(b: Vec<u8>, from: int) -> Result<Dims, string> {
+    if byte_at(b, from) != 40 {
+        return Err("malformed header: shape must be a tuple")
+    }
+    let mut dims: Vec<int> = []
+    let mut i = skip_space(b, from + 1)
+    while byte_at(b, i) != 41 {
+        let number = read_int(b, i)?
+        dims.push(number.value)
+        i = skip_space(b, number.end)
+        if byte_at(b, i) == 44 {
+            i = skip_space(b, i + 1)
+        } else if byte_at(b, i) != 41 || (dims.len() as int) < 2 {
+            return Err("malformed header: shape must be a tuple")
+        }
+    }
+    Ok(Dims { value: dims, end: i + 1 })
+}
+
+/// Parse the header dictionary text, such as `{'descr': '<f4', 'fortran_order': False, 'shape': (2, 3), }`. Keys may
+/// come in any order. All three keys are required and no others are accepted. This reports what the header says;
+/// `read` decides which dtypes and orders are supported.
+pub fn parse_header(text: string) -> Result<Header, string> {
+    let mut b: Vec<u8> = []
+    for c in text.bytes() {
+        b.push(c)
+    }
+    let mut i = skip_space(b, 0)
+    if byte_at(b, i) != 123 {
+        return Err("malformed header: expected a dictionary")
+    }
+    i = skip_space(b, i + 1)
+    let mut descr = ""
+    let mut fortran_order = false
+    let mut shape: Vec<int> = []
+    let mut seen_descr = false
+    let mut seen_order = false
+    let mut seen_shape = false
+    while byte_at(b, i) != 125 {
+        let key = read_string(b, i)?
+        i = skip_space(b, key.end)
+        if byte_at(b, i) != 58 {
+            return Err("malformed header: expected ':' after a key")
+        }
+        i = skip_space(b, i + 1)
+        if key.value == "descr" && !seen_descr {
+            if byte_at(b, i) == 91 {
+                return Err("unsupported dtype: structured arrays are not supported")
+            }
+            let value = read_string(b, i)?
+            descr = value.value
+            i = value.end
+            seen_descr = true
+        } else if key.value == "fortran_order" && !seen_order {
+            let flag = read_bool(b, i)?
+            fortran_order = flag.value
+            i = flag.end
+            seen_order = true
+        } else if key.value == "shape" && !seen_shape {
+            let dims = read_shape(b, i)?
+            shape = dims.value
+            i = dims.end
+            seen_shape = true
+        } else {
+            return Err("malformed header: unknown or repeated key")
+        }
+        i = skip_space(b, i)
+        if byte_at(b, i) == 44 {
+            i = skip_space(b, i + 1)
+        } else if byte_at(b, i) != 125 {
+            return Err("malformed header: expected ',' or '}'")
+        }
+    }
+    if skip_space(b, i + 1) != (b.len() as int) {
+        return Err("malformed header: unexpected text after the dictionary")
+    }
+    if !seen_descr || !seen_order || !seen_shape {
+        return Err("malformed header: descr, fortran_order and shape are all required")
+    }
+    Ok(Header { descr: descr, fortran_order: fortran_order, shape: shape })
+}
+
+// Bytes per element, or why the dtype is not supported.
+fn item_size(descr: string) -> Result<int, string> {
+    if descr == "|u1" || descr == "<u1" || descr == "|i1" || descr == "<i1" || descr == "|b1" {
+        return Ok(1)
+    }
+    if descr == "<u2" {
+        return Ok(2)
+    }
+    if descr == "<f4" || descr == "<i4" {
+        return Ok(4)
+    }
+    if descr == "<f8" || descr == "<i8" {
+        return Ok(8)
+    }
+    if strings.starts_with(descr, ">") {
+        return Err("unsupported dtype: big-endian data is not supported")
+    }
+    Err("unsupported dtype: ${descr}")
+}
+
+// Payload size in bytes, refused when it is above `max_bytes`. Divides before multiplying so nothing overflows.
+fn payload_size(shape: Vec<int>, width: int, max_bytes: int) -> Result<int, string> {
+    let mut empty = false
+    for d in shape {
+        if d == 0 {
+            empty = true
+        }
+    }
+    let mut size = if empty { 0 } else { width }
+    if !empty {
+        for d in shape {
+            if size > max_bytes / d {
+                return Err("array is larger than max_bytes")
+            }
+            size = size * d
+        }
+    }
+    if size > max_bytes {
+        return Err("array is larger than max_bytes")
+    }
+    Ok(size)
+}
+
+fn u16_at(data: Vec<u8>, at: int) -> int {
+    (data[at] as int) | ((data[at + 1] as int) << 8)
+}
+
+fn u32_at(data: Vec<u8>, at: int) -> int {
+    u16_at(data, at) | (u16_at(data, at + 2) << 16)
+}
+
+fn has_magic(data: Vec<u8>) -> bool {
+    byte_at(data, 0) == 147 && matches_at(data, 1, "NUMPY")
+}
+
+/// Read a complete `.npy` file. `max_bytes` bounds the payload size the header may declare; it is checked before the
+/// payload is copied. The payload must be exactly as long as the shape and dtype require.
+pub fn read(data: Vec<u8>, max_bytes: int) -> Result<NpyArray, string> {
+    let total = data.len() as int
+    if !has_magic(data) {
+        return Err("bad magic: not a .npy file")
+    }
+    let major = byte_at(data, 6)
+    let minor = byte_at(data, 7)
+    if major < 1 || major > 3 || minor != 0 {
+        return Err("unsupported .npy format version")
+    }
+    let length_width = if major == 1 { 2 } else { 4 }
+    let text_start = 8 + length_width
+    if text_start > total {
+        return Err("header length runs past the end of the data")
+    }
+    let text_len = if major == 1 { u16_at(data, 8) } else { u32_at(data, 8) }
+    if text_len > total - text_start {
+        return Err("header length runs past the end of the data")
+    }
+    if text_len > MAX_HEADER_BYTES {
+        return Err("header is larger than 10000 bytes")
+    }
+    let payload_start = text_start + text_len
+    let raw = slice(data, text_start, payload_start)
+    if major < 3 {
+        // Index loop: `for c in raw` would consume `raw`, which `utf8_decode` needs below.
+        let mut at = 0
+        while at < (raw.len() as int) {
+            if byte_at(raw, at) > 127 {
+                return Err("malformed header: not ASCII")
+            }
+            at = at + 1
+        }
+    }
+    let text = match encoding.utf8_decode(raw) {
+        Ok(t) => t,
+        Err(_) => return Err("malformed header: not valid UTF-8"),
+    }
+    let header = parse_header(text)?
+    if header.fortran_order {
+        return Err("fortran_order arrays are not supported")
+    }
+    let width = item_size(header.descr)?
+    let expected = payload_size(header.shape, width, max_bytes)?
+    let actual = total - payload_start
+    if actual < expected {
+        return Err("truncated payload: shorter than the shape requires")
+    }
+    if actual > expected {
+        return Err("payload size mismatch: longer than the shape requires")
+    }
+    let payload = slice(data, payload_start, total)
+    Ok(NpyArray { dtype: header.descr, shape: header.shape, data: payload })
+}
+
+// Elements in the payload, which must be a whole number of them.
+fn element_count(array: NpyArray, width: int) -> Result<int, string> {
+    let len = array.data.len() as int
+    if len % width != 0 {
+        return Err("payload is not a whole number of elements")
+    }
+    Ok(len / width)
+}
+
+fn float32_at(data: Vec<u8>, at: int) -> f64 {
+    let bits = u32_at(data, at)
+    let exponent = (bits >> 23) & 255
+    let mantissa = bits & 8388607
+    let mut magnitude = 0.0
+    if exponent == 255 {
+        magnitude = if mantissa == 0 { f64::INFINITY } else { f64::NAN }
+    } else if exponent == 0 {
+        magnitude = (mantissa as f64) * 1.401298464324817e-45
+    } else {
+        magnitude = (1.0 + (mantissa as f64) / 8388608.0) * (2.0 as f64).powi((exponent - 127) as i32)
+    }
+    if ((bits >> 31) & 1) == 1 {
+        return -magnitude
+    }
+    magnitude
+}
+
+fn float64_at(data: Vec<u8>, at: int) -> f64 {
+    let low = u32_at(data, at)
+    let high = u32_at(data, at + 4)
+    let exponent = (high >> 20) & 2047
+    let mantissa = (high & 1048575) * 4294967296 + low
+    let fraction = (mantissa as f64) / 4503599627370496.0
+    let mut magnitude = 0.0
+    if exponent == 2047 {
+        magnitude = if mantissa == 0 { f64::INFINITY } else { f64::NAN }
+    } else if exponent == 0 {
+        magnitude = fraction * (2.0 as f64).powi(-1022 as i32)
+    } else {
+        magnitude = (1.0 + fraction) * (2.0 as f64).powi((exponent - 1023) as i32)
+    }
+    if ((high >> 31) & 1) == 1 {
+        return -magnitude
+    }
+    magnitude
+}
+
+/// The elements of an `<f4` array, in C order. Other dtypes are refused rather than rounded.
+pub fn to_f32(array: NpyArray) -> Result<Vec<f32>, string> {
+    if array.dtype != "<f4" {
+        return Err("to_f32 needs dtype <f4, got ${array.dtype}")
+    }
+    let count = element_count(array, 4)?
+    let mut out: Vec<f32> = []
+    let mut i = 0
+    while i < count {
+        out.push(float32_at(array.data, i * 4) as f32)
+        i = i + 1
+    }
+    Ok(out)
+}
+
+/// The elements of an `<f4` or `<f8` array as `f64`, in C order.
+pub fn to_f64(array: NpyArray) -> Result<Vec<f64>, string> {
+    if array.dtype != "<f4" && array.dtype != "<f8" {
+        return Err("to_f64 needs dtype <f4 or <f8, got ${array.dtype}")
+    }
+    let width = if array.dtype == "<f4" { 4 } else { 8 }
+    let count = element_count(array, width)?
+    let mut out: Vec<f64> = []
+    let mut i = 0
+    while i < count {
+        if width == 4 {
+            out.push(float32_at(array.data, i * 4))
+        } else {
+            out.push(float64_at(array.data, i * 8))
+        }
+        i = i + 1
+    }
+    Ok(out)
+}
+
+fn integer_at(data: Vec<u8>, at: int, dtype: string) -> int {
+    if dtype == "<i8" {
+        let low = u32_at(data, at)
+        let high = u32_at(data, at + 4)
+        let signed_high = if high >= 2147483648 { high - 4294967296 } else { high }
+        return signed_high * 4294967296 + low
+    }
+    if dtype == "<i4" {
+        let v = u32_at(data, at)
+        return if v >= 2147483648 { v - 4294967296 } else { v }
+    }
+    if dtype == "<u2" {
+        return u16_at(data, at)
+    }
+    let byte = data[at] as int
+    if dtype == "|b1" {
+        return if byte == 0 { 0 } else { 1 }
+    }
+    if (dtype == "|i1" || dtype == "<i1") && byte >= 128 {
+        return byte - 256
+    }
+    byte
+}
+
+/// The elements of an integer or boolean array widened to `int` (64 bit), in C order. Booleans become 0 or 1.
+/// Floating-point arrays are refused.
+pub fn to_i64(array: NpyArray) -> Result<Vec<int>, string> {
+    if array.dtype == "<f4" || array.dtype == "<f8" {
+        return Err("to_i64 needs an integer or boolean dtype, got ${array.dtype}")
+    }
+    let width = item_size(array.dtype)?
+    let count = element_count(array, width)?
+    let mut out: Vec<int> = []
+    let mut i = 0
+    while i < count {
+        out.push(integer_at(array.data, i * width, array.dtype))
+        i = i + 1
+    }
+    Ok(out)
+}
